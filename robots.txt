@@ -1,0 +1,45 @@
+# وكالة الغزالي للسفريات والسياحة - ملف robots.txt
+# يحدد قواعد الزحف والأرشفة لمحركات البحث
+
+# السماح لجميع محركات البحث
+User-agent: *
+Allow: /
+Allow: /index.php
+Allow: /about.php
+Allow: /services.php
+Allow: /contact.php
+Allow: /subscribe.php
+
+# منع الزحف إلى المجلدات الحساسة
+Disallow: /admin/
+Disallow: /includes/
+Disallow: /api/
+Disallow: /assets/uploads/
+Disallow: /assets/css/
+Disallow: /assets/js/
+
+# منع الملفات المؤقتة والنسخ الاحتياطية
+Disallow: /*.sql$
+Disallow: /*.log$
+Disallow: /*.backup$
+Disallow: /*.zip$
+
+# تحديد موقع Sitemap
+Sitemap: https://8000-iiiutftich1n48ueybhux-83bbb250.us2.manus.computer/sitemap.php
+
+# تحديد معدل الزحف (اختياري)
+Crawl-delay: 1
+
+# قواعس خاصة لـ Google
+User-agent: Googlebot
+Allow: /
+Disallow: /admin/
+Disallow: /includes/
+Disallow: /api/
+
+# قواعس خاصة لـ Bing
+User-agent: Bingbot
+Allow: /
+Disallow: /admin/
+Disallow: /includes/
+Disallow: /api/

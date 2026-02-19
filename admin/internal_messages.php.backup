@@ -1,0 +1,440 @@
+<?php
+session_start();
+require_once '../includes/db.php';
+
+if(!isset($_SESSION['admin_id'])) {
+    header('Location: login.php');
+    exit();
+}
+
+$current_user_id = $_SESSION['admin_id'];
+$upload_dir = '../assets/uploads/chat/';
+if (!is_dir($upload_dir)) {
+    mkdir($upload_dir, 0777, true);
+}
+
+// جلب دور المستخدم الحالي
+$user_role = $_SESSION['role'] ?? 'editor';
+$is_admin = ($user_role === 'admin' || $user_role === 'developer');
+
+// معالجة طلبات AJAX قبل تحميل الهيدر
+if(isset($_GET['action'])) {
+    $action = $_GET['action'];
+    header('Content-Type: application/json');
+    
+    if($action == 'send') {
+        $receiver_id = (int)$_POST['receiver_id'];
+        $message = $_POST['message'] ?? '';
+        $image_path = null;
+        
+        if(!empty($_FILES['chat_image']['name'])) {
+            $ext = pathinfo($_FILES['chat_image']['name'], PATHINFO_EXTENSION);
+            $image_name = time() . '_' . uniqid() . '.' . $ext;
+            if(move_uploaded_file($_FILES['chat_image']['tmp_name'], $upload_dir . $image_name)) {
+                $image_path = 'assets/uploads/chat/' . $image_name;
+            }
+        }
+        
+        if($receiver_id > 0 && (!empty($message) || $image_path)) {
+            $stmt = $pdo->prepare("INSERT INTO internal_messages (sender_id, receiver_id, message, image_path) VALUES (?, ?, ?, ?)");
+            $stmt->execute([$current_user_id, $receiver_id, $message, $image_path]);
+            echo json_encode(['status' => 'success']);
+        } else {
+            echo json_encode(['status' => 'error', 'message' => 'بيانات ناقصة']);
+        }
+        exit();
+    }
+
+    if($action == 'edit') {
+        $msg_id = (int)$_POST['msg_id'];
+        $new_message = $_POST['message'];
+        $stmt = $pdo->prepare("UPDATE internal_messages SET message = ? WHERE id = ? AND sender_id = ?");
+        $stmt->execute([$new_message, $msg_id, $current_user_id]);
+        echo json_encode(['status' => 'success']);
+        exit();
+    }
+
+    if($action == 'delete') {
+        $msg_id = (int)$_POST['msg_id'];
+        $type = $_POST['type'] ?? 'both'; // both or me
+        
+        if($type == 'both') {
+            $stmt = $pdo->prepare("UPDATE internal_messages SET is_deleted = 1, message = 'تم حذف هذه الرسالة' WHERE id = ? AND sender_id = ?");
+            $stmt->execute([$msg_id, $current_user_id]);
+        } else {
+            // حذف عندي فقط (يمكن استخدام حقل جديد أو مجرد تحديث الحالة للمرسل)
+            $stmt = $pdo->prepare("UPDATE internal_messages SET is_deleted = 1, message = 'تم حذف الرسالة من قبلك' WHERE id = ? AND sender_id = ?");
+            $stmt->execute([$msg_id, $current_user_id]);
+        }
+        echo json_encode(['status' => 'success']);
+        exit();
+    }
+    
+    if($action == 'fetch') {
+        $chat_user_id = (int)$_GET['user'];
+        $u1 = isset($_GET['u1']) ? (int)$_GET['u1'] : $current_user_id;
+        
+        // التحقق من الحذف التلقائي (سناب شات)
+        if($u1 == $current_user_id) {
+            $settings = $pdo->query("SELECT auto_delete_messages FROM settings LIMIT 1")->fetch();
+            if($settings && $settings['auto_delete_messages']) {
+                // الحذف التلقائي يطبق فقط إذا كان الطرفان محررين (ليسوا أدمن)
+                // أو حسب رغبة المستخدم: "يعامل فقط بين المحررين لكن المدير يظهر له كل المحدثه ويشوفه"
+                $receiver_info = $pdo->prepare("SELECT role FROM users WHERE id = ?");
+                $receiver_info->execute([$chat_user_id]);
+                $receiver_role = $receiver_info->fetchColumn();
+                
+                // إذا كان المستخدم الحالي محرر والطرف الآخر محرر، يتم الحذف التلقائي
+                if($user_role == 'editor' && $receiver_role == 'editor') {
+                    $pdo->prepare("UPDATE internal_messages SET is_deleted = 1, message = 'تم حذف هذه الرسالة تلقائياً بعد القراءة' WHERE sender_id = ? AND receiver_id = ? AND is_read = 0")->execute([$chat_user_id, $current_user_id]);
+                }
+            }
+            $pdo->prepare("UPDATE internal_messages SET is_read = 1 WHERE sender_id = ? AND receiver_id = ? AND is_read = 0")->execute([$chat_user_id, $current_user_id]);
+        }
+        
+        $msg_stmt = $pdo->prepare("SELECT * FROM internal_messages WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?) ORDER BY created_at ASC");
+        $msg_stmt->execute([$u1, $chat_user_id, $chat_user_id, $u1]);
+        $messages = $msg_stmt->fetchAll();
+        
+        ob_start();
+        if(empty($messages)) {
+            echo '<div class="text-center text-muted my-5"><i class="fas fa-comment-dots fa-3x mb-3 opacity-25"></i><p>ابدأ المحادثة الآن...</p></div>';
+        } else {
+            foreach($messages as $msg) {
+                $is_sent = ($msg['sender_id'] == $u1);
+                $is_deleted = (isset($msg['is_deleted']) && $msg['is_deleted'] == 1);
+                ?>
+                <div class="message-wrapper <?php echo $is_sent ? 'sent' : 'received'; ?>" 
+                     data-id="<?php echo $msg['id']; ?>" 
+                     onmousedown="startLongPress(event, <?php echo $msg['id']; ?>, <?php echo $is_sent ? 'true' : 'false'; ?>, '<?php echo addslashes($msg['message']); ?>')"
+                     onmouseup="cancelLongPress()"
+                     onmouseleave="cancelLongPress()"
+                     ontouchstart="startLongPress(event, <?php echo $msg['id']; ?>, <?php echo $is_sent ? 'true' : 'false'; ?>, '<?php echo addslashes($msg['message']); ?>')"
+                     ontouchend="cancelLongPress()">
+                    <div class="message-content <?php echo $is_deleted ? 'deleted' : ''; ?>">
+                        <?php if(!$is_deleted && $msg['image_path']): ?>
+                            <img src="../<?php echo $msg['image_path']; ?>" class="chat-image-preview" onclick="window.open(this.src)">
+                        <?php endif; ?>
+                        <div class="text"><?php echo nl2br(htmlspecialchars($msg['message'])); ?></div>
+                        <div class="meta">
+                            <span><?php echo date('H:i', strtotime($msg['created_at'])); ?></span>
+                            <?php if($is_sent): ?>
+                                <i class="fas fa-check-double ms-1 <?php echo $msg['is_read'] ? 'text-info' : 'text-muted'; ?>"></i>
+                            <?php endif; ?>
+                        </div>
+                    </div>
+                </div>
+                <?php
+            }
+        }
+        $html = ob_get_clean();
+        echo json_encode(['html' => $html]);
+        exit();
+    }
+}
+
+// تحميل الهيدر بعد معالجة AJAX
+require_once 'header.php';
+
+$chat_user_id = isset($_GET['user']) ? (int)$_GET['user'] : 0;
+
+if ($is_admin) {
+    $users_stmt = $pdo->prepare("SELECT id, full_name, username, role, profile_image FROM users WHERE id != ? ORDER BY full_name ASC");
+    $users_stmt->execute([$current_user_id]);
+} else {
+    $users_stmt = $pdo->prepare("SELECT DISTINCT u.id, u.full_name, u.username, u.role, u.profile_image 
+                                FROM users u 
+                                LEFT JOIN internal_messages m ON (u.id = m.sender_id OR u.id = m.receiver_id)
+                                WHERE u.id != ? AND (u.role IN ('admin', 'developer') OR m.sender_id = ? OR m.receiver_id = ?)
+                                ORDER BY u.full_name ASC");
+    $users_stmt->execute([$current_user_id, $current_user_id, $current_user_id]);
+}
+$users_list = $users_stmt->fetchAll();
+
+$chat_user = null;
+if($chat_user_id > 0) {
+    $chat_user_info = $pdo->prepare("SELECT full_name, username, profile_image FROM users WHERE id = ?");
+    $chat_user_info->execute([$chat_user_id]);
+    $chat_user = $chat_user_info->fetch();
+}
+?>
+
+<style>
+    .chat-app { height: 80vh; min-height: 600px; display: flex; background: #fff; border-radius: 15px; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,0.08); margin-bottom: 20px; position: relative; }
+    .chat-sidebar { width: 320px; border-left: 1px solid #f0f0f0; display: flex; flex-direction: column; background: #fcfcfc; transition: 0.3s; }
+    .chat-main { flex: 1; display: flex; flex-direction: column; background: #fff; position: relative; transition: 0.3s; }
+    .sidebar-header { padding: 20px; background: #fff; border-bottom: 1px solid #f0f0f0; }
+    .search-box { background: #f3f3f3; border-radius: 10px; padding: 8px 15px; display: flex; align-items: center; }
+    .search-box input { border: none; background: transparent; width: 100%; padding: 0 10px; font-size: 0.9rem; outline: none; }
+    .user-list { flex: 1; overflow-y: auto; }
+    .user-card { padding: 15px 20px; display: flex; align-items: center; cursor: pointer; transition: 0.3s; text-decoration: none; color: inherit; border-bottom: 1px solid #f9f9f9; }
+    .user-card:hover { background: #f5f5f5; }
+    .user-card.active { background: #eef2ff; border-right: 4px solid #4f46e5; }
+    .user-avatar { width: 48px; height: 48px; border-radius: 12px; background: #4f46e5; color: #fff; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 1.2rem; margin-left: 15px; flex-shrink: 0; overflow: hidden; }
+    .user-avatar img { width: 100%; height: 100%; object-fit: cover; }
+    .user-info { flex: 1; overflow: hidden; }
+    .user-name { font-weight: 600; margin-bottom: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .user-status { font-size: 0.8rem; color: #888; }
+    .unread-dot { width: 10px; height: 10px; background: #ef4444; border-radius: 50%; margin-right: 10px; }
+    .chat-header { padding: 15px 25px; border-bottom: 1px solid #f0f0f0; display: flex; align-items: center; justify-content: space-between; background: #fff; }
+    .chat-body { flex: 1; padding: 25px; overflow-y: auto; background: #f8fafc; display: flex; flex-direction: column; }
+    .message-wrapper { display: flex; margin-bottom: 20px; width: 100%; position: relative; cursor: pointer; -webkit-user-select: none; user-select: none; }
+    .message-wrapper.sent { justify-content: flex-end; }
+    .message-wrapper.received { justify-content: flex-start; }
+    .message-content { max-width: 70%; padding: 12px 16px; border-radius: 15px; position: relative; box-shadow: 0 2px 5px rgba(0,0,0,0.03); transition: transform 0.1s; }
+    .message-wrapper:active .message-content { transform: scale(0.98); }
+    .sent .message-content { background: #4f46e5; color: #fff; border-bottom-left-radius: 2px; }
+    .received .message-content { background: #fff; color: #333; border-bottom-right-radius: 2px; }
+    .message-content.deleted { font-style: italic; opacity: 0.6; }
+    .message-content .text { font-size: 0.95rem; line-height: 1.5; }
+    .message-content .meta { font-size: 0.7rem; margin-top: 5px; display: flex; align-items: center; justify-content: flex-end; opacity: 0.8; }
+    
+    /* قائمة الخيارات المنبثقة */
+    .long-press-menu { position: fixed; background: #fff; border-radius: 12px; box-shadow: 0 10px 40px rgba(0,0,0,0.15); z-index: 10000; display: none; min-width: 180px; overflow: hidden; animation: fadeIn 0.2s; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+    .long-press-menu div { padding: 12px 20px; font-size: 0.9rem; color: #333; cursor: pointer; transition: 0.2s; display: flex; align-items: center; gap: 10px; }
+    .long-press-menu div:hover { background: #f5f5f5; }
+    .long-press-menu div.text-danger { color: #ef4444; }
+    
+    .chat-footer { padding: 20px; background: #fff; border-top: 1px solid #f0f0f0; }
+    .input-wrapper { background: #f3f4f6; border-radius: 15px; padding: 5px 10px; display: flex; align-items: center; gap: 10px; }
+    .input-wrapper input { flex: 1; border: none; background: transparent; padding: 10px; outline: none; font-size: 0.95rem; }
+    .btn-icon { width: 40px; height: 40px; border-radius: 10px; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: 0.2s; border: none; }
+    .btn-send { background: #4f46e5; color: #fff; }
+    .btn-attach { color: #6b7280; background: transparent; }
+    .chat-image-preview { max-width: 250px; border-radius: 10px; margin-bottom: 8px; cursor: pointer; display: block; }
+
+    @media (max-width: 768px) {
+        .chat-app { height: calc(100vh - 100px); border-radius: 0; }
+        .chat-sidebar { width: 100%; position: absolute; height: 100%; z-index: 2; left: 0; top: 0; }
+        .chat-main { width: 100%; position: absolute; height: 100%; z-index: 1; left: 0; top: 0; transform: translateX(-100%); }
+        .chat-app.show-chat .chat-sidebar { transform: translateX(100%); }
+        .chat-app.show-chat .chat-main { transform: translateX(0); }
+    }
+</style>
+
+<div class="container-fluid p-0 p-md-3">
+    <div class="chat-app <?php echo ($chat_user_id > 0) ? 'show-chat' : ''; ?>" id="chatApp">
+        <div class="chat-sidebar">
+            <div class="sidebar-header">
+                <div class="search-box"><i class="fas fa-search text-muted"></i><input type="text" placeholder="بحث..."></div>
+            </div>
+            <div class="user-list">
+                <?php foreach($users_list as $user): 
+                    $unread_stmt = $pdo->prepare("SELECT COUNT(*) FROM internal_messages WHERE sender_id = ? AND receiver_id = ? AND is_read = 0");
+                    $unread_stmt->execute([$user['id'], $current_user_id]);
+                    $unread_count = $unread_stmt->fetchColumn();
+                ?>
+                    <a href="internal_messages.php?user=<?php echo $user['id']; ?>" class="user-card <?php echo ($chat_user_id == $user['id'] && !isset($_GET['u1'])) ? 'active' : ''; ?>">
+                        <div class="user-avatar">
+                            <?php if($user['profile_image']): ?>
+                                <img src="../assets/uploads/profiles/<?php echo $user['profile_image']; ?>">
+                            <?php else: ?>
+                                <?php echo mb_substr($user['full_name'] ?: $user['username'], 0, 1, 'utf-8'); ?>
+                            <?php endif; ?>
+                        </div>
+                        <div class="user-info">
+                            <div class="user-name"><?php echo htmlspecialchars($user['full_name'] ?: $user['username']); ?></div>
+                            <div class="user-status"><?php echo $user['role']; ?></div>
+                        </div>
+                        <?php if($unread_count > 0): ?><div class="unread-dot"></div><?php endif; ?>
+                    </a>
+                <?php endforeach; ?>
+                <?php if($is_admin): ?>
+                    <div class="px-4 py-3 text-muted small fw-bold bg-light">رقابة المحادثات</div>
+                    <?php 
+                    $all_chats = $pdo->query("SELECT DISTINCT LEAST(sender_id, receiver_id) as u1, GREATEST(sender_id, receiver_id) as u2, MAX(created_at) as last_msg FROM internal_messages WHERE sender_id != receiver_id GROUP BY u1, u2 ORDER BY last_msg DESC LIMIT 10")->fetchAll();
+                    foreach($all_chats as $chat):
+                        if($chat['u1'] == $current_user_id || $chat['u2'] == $current_user_id) continue;
+                        $u1_info = $pdo->prepare("SELECT full_name, username, profile_image FROM users WHERE id = ?");
+                        $u1_info->execute([$chat['u1']]); $user1 = $u1_info->fetch();
+                        $u2_info = $pdo->prepare("SELECT full_name, username, profile_image FROM users WHERE id = ?");
+                        $u2_info->execute([$chat['u2']]); $user2 = $u2_info->fetch();
+                    ?>
+                        <a href="internal_messages.php?user=<?php echo $chat['u2']; ?>&u1=<?php echo $chat['u1']; ?>" class="user-card <?php echo (isset($_GET['u1']) && $_GET['u1'] == $chat['u1'] && $_GET['user'] == $chat['u2']) ? 'active' : ''; ?>">
+                            <div class="user-avatar" style="background: #10b981;">
+                                <?php if($user1['profile_image']): ?>
+                                    <img src="../assets/uploads/profiles/<?php echo $user1['profile_image']; ?>">
+                                <?php else: ?>
+                                    <i class="fas fa-users small"></i>
+                                <?php endif; ?>
+                            </div>
+                            <div class="user-info">
+                                <div class="user-name small"><?php echo htmlspecialchars($user1['full_name'] ?: $user1['username']); ?></div>
+                                <div class="user-status">مع: <?php echo htmlspecialchars($user2['full_name'] ?: $user2['username']); ?></div>
+                            </div>
+                        </a>
+                    <?php endforeach; ?>
+                <?php endif; ?>
+            </div>
+        </div>
+
+        <div class="chat-main">
+            <?php if($chat_user): ?>
+                <div class="chat-header">
+                    <div class="d-flex align-items-center">
+                        <a href="internal_messages.php" class="btn btn-light btn-sm me-3"><i class="fas fa-arrow-right"></i></a>
+                        <div class="user-avatar" style="width: 40px; height: 40px; margin-left: 10px;">
+                            <?php if($chat_user['profile_image']): ?>
+                                <img src="../assets/uploads/profiles/<?php echo $chat_user['profile_image']; ?>">
+                            <?php else: ?>
+                                <?php echo mb_substr($chat_user['full_name'] ?: $chat_user['username'], 0, 1, 'utf-8'); ?>
+                            <?php endif; ?>
+                        </div>
+                        <div>
+                            <div class="user-name mb-0"><?php echo htmlspecialchars($chat_user['full_name'] ?: $chat_user['username']); ?></div>
+                            <div class="user-status small">نشط الآن</div>
+                        </div>
+                    </div>
+                    <?php if(isset($_GET['u1'])): ?>
+                        <span class="badge bg-warning text-dark"><i class="fas fa-eye me-1"></i> وضع الرقابة</span>
+                    <?php endif; ?>
+                </div>
+                <div class="chat-body" id="chatBody">
+                    <!-- الرسائل تحمل هنا عبر AJAX -->
+                </div>
+                <?php if(!isset($_GET['u1'])): ?>
+                <div class="chat-footer">
+                    <form id="chatForm" enctype="multipart/form-data">
+                        <input type="hidden" name="receiver_id" value="<?php echo $chat_user_id; ?>">
+                        <div class="input-wrapper">
+                            <button type="button" class="btn-icon btn-attach" onclick="document.getElementById('chatImage').click()">
+                                <i class="fas fa-paperclip"></i>
+                            </button>
+                            <input type="file" id="chatImage" name="chat_image" hidden accept="image/*">
+                            <input type="text" name="message" id="messageInput" placeholder="اكتب رسالتك هنا..." autocomplete="off">
+                            <button type="submit" class="btn-icon btn-send">
+                                <i class="fas fa-paper-plane"></i>
+                            </button>
+                        </div>
+                    </form>
+                </div>
+                <?php endif; ?>
+            <?php else: ?>
+                <div class="h-100 d-flex flex-column align-items-center justify-content-center text-muted opacity-50">
+                    <i class="fas fa-comments fa-5x mb-4"></i>
+                    <h4>اختر محادثة للبدء</h4>
+                </div>
+            <?php endif; ?>
+        </div>
+    </div>
+</div>
+
+<!-- قائمة الخيارات المنبثقة -->
+<div class="long-press-menu" id="longPressMenu">
+    <div id="editOption" onclick="triggerEdit()"><i class="fas fa-edit"></i> تعديل الرسالة</div>
+    <div id="deleteBothOption" onclick="triggerDelete('both')" class="text-danger"><i class="fas fa-trash-alt"></i> حذف لدى الجميع</div>
+    <div id="deleteMeOption" onclick="triggerDelete('me')" class="text-danger"><i class="fas fa-trash"></i> حذف عندي فقط</div>
+</div>
+
+<script>
+let longPressTimer;
+let currentMsgId;
+let currentMsgText;
+
+function startLongPress(e, id, isSent, text) {
+    currentMsgId = id;
+    currentMsgText = text;
+    
+    // إظهار الخيارات فقط إذا كانت الرسالة مرسلة من المستخدم الحالي
+    // أو خيار "حذف عندي" للرسائل المستلمة
+    longPressTimer = setTimeout(() => {
+        const menu = document.getElementById('longPressMenu');
+        const editOpt = document.getElementById('editOption');
+        const delBothOpt = document.getElementById('deleteBothOption');
+        
+        if(isSent) {
+            editOpt.style.display = 'flex';
+            delBothOpt.style.display = 'flex';
+        } else {
+            editOpt.style.display = 'none';
+            delBothOpt.style.display = 'none';
+        }
+        
+        menu.style.display = 'block';
+        menu.style.top = (e.clientY || e.touches[0].clientY) + 'px';
+        menu.style.left = (e.clientX || e.touches[0].clientX) + 'px';
+    }, 600);
+}
+
+function cancelLongPress() {
+    clearTimeout(longPressTimer);
+}
+
+function triggerEdit() {
+    hideMenu();
+    const newText = prompt('تعديل الرسالة:', currentMsgText);
+    if(newText && newText !== currentMsgText) {
+        const formData = new FormData();
+        formData.append('msg_id', currentMsgId);
+        formData.append('message', newText);
+        fetch('internal_messages.php?action=edit', {
+            method: 'POST',
+            body: formData
+        }).then(() => fetchMessages());
+    }
+}
+
+function triggerDelete(type) {
+    hideMenu();
+    const confirmMsg = type === 'both' ? 'هل تريد حذف الرسالة لدى الجميع؟' : 'هل تريد حذف الرسالة من عندك فقط؟';
+    if(confirm(confirmMsg)) {
+        const formData = new FormData();
+        formData.append('msg_id', currentMsgId);
+        formData.append('type', type);
+        fetch('internal_messages.php?action=delete', {
+            method: 'POST',
+            body: formData
+        }).then(() => fetchMessages());
+    }
+}
+
+function hideMenu() {
+    document.getElementById('longPressMenu').style.display = 'none';
+}
+
+document.addEventListener('click', hideMenu);
+
+const chatBody = document.getElementById('chatBody');
+const chatForm = document.getElementById('chatForm');
+const chatUserId = <?php echo $chat_user_id; ?>;
+const u1 = <?php echo isset($_GET['u1']) ? (int)$_GET['u1'] : 0; ?>;
+
+function fetchMessages() {
+    if(chatUserId === 0) return;
+    let url = `internal_messages.php?action=fetch&user=${chatUserId}`;
+    if(u1 > 0) url += `&u1=${u1}`;
+    
+    fetch(url)
+        .then(res => res.json())
+        .then(data => {
+            const isAtBottom = chatBody.scrollHeight - chatBody.scrollTop <= chatBody.clientHeight + 100;
+            chatBody.innerHTML = data.html;
+            if(isAtBottom) chatBody.scrollTop = chatBody.scrollHeight;
+        });
+}
+
+if(chatForm) {
+    chatForm.onsubmit = (e) => {
+        e.preventDefault();
+        const formData = new FormData(chatForm);
+        fetch('internal_messages.php?action=send', {
+            method: 'POST',
+            body: formData
+        }).then(res => res.json()).then(data => {
+            if(data.status === 'success') {
+                chatForm.reset();
+                fetchMessages();
+            }
+        });
+    };
+}
+
+if(chatUserId > 0) {
+    setInterval(fetchMessages, 3000);
+    fetchMessages();
+    setTimeout(() => { chatBody.scrollTop = chatBody.scrollHeight; }, 500);
+}
+</script>
+
+<?php require_once 'footer.php'; ?>
